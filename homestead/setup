@@ -1,0 +1,44 @@
+#!/bin/bash
+set -euo pipefail
+cd /opt/homestead
+if [[ ${1:-} == --check ]]; then bash -n guest; sha256sum -c SHA256SUMS; exit; fi
+[[ $EUID == 0 ]] || exit 1
+case ${1:-control} in
+control) n=control; ram=4096; ssh=2222; extra=,hostfwd=tcp:127.0.0.1:8000-:8000;;
+sandbox) n=sandbox; ram=2048; ssh=2223; extra=;;
+stop-sandbox) systemctl stop homestead-sandbox; exit;;
+*) exit 2;; esac
+python3 -c 'import os,fcntl; assert fcntl.ioctl(os.open("/dev/kvm",os.O_RDWR),0xae00,0)==12' || { echo 'KVM unavailable; enable SVM or VT-x. No host Docker fallback.'; exit 1; }
+sha256sum -c SHA256SUMS
+sha512sum -c base.sha512
+if systemctl is-active --quiet homestead-$n; then echo Already-running; exit; fi
+u=hs-$n
+id "$u" >/dev/null 2>&1 || useradd --system -M -s /usr/sbin/nologin "$u"
+d=/var/lib/homestead-$n
+install -d -m 750 -g "$u" "$d"
+key=/root/homestead-$n
+[[ -f $key ]] || ssh-keygen -q -t ed25519 -N '' -f "$key"
+if [[ $n == sandbox || ! -f $d/os.qcow2 ]]; then
+  img=$(mktemp -d); trap 'rm -rf "$img"' EXIT
+  qemu-img create -f qcow2 -F qcow2 -b /opt/homestead/base.qcow2 "$img/os" 40G
+  printf 'instance-id: hs-%s-%s\nlocal-hostname: hs-%s\n' "$n" "$(date +%s)" "$n" > "$img/meta-data"
+  printf '#cloud-config\nssh_pwauth: false\nssh_authorized_keys:\n  - %s\npackage_update: true\npackages: [curl, ca-certificates, openssl, openssh-server]\n' "$(<"$key.pub")" > "$img/user-data"
+  if [[ $n == control ]]; then
+    printf 'write_files:\n' >> "$img/user-data"
+    for f in guest install.sh SHA256SUMS; do
+      printf '  - path: /opt/homestead/%s\n    encoding: b64\n    content: %s\n' "$f" "$(base64 -w0 "$f")" >> "$img/user-data"
+    done
+    printf 'runcmd:\n  - [bash, /opt/homestead/guest]\n' >> "$img/user-data"
+  else
+    printf 'runcmd:\n  - [apt-get, install, -y, docker.io]\n  - [systemctl, enable, --now, docker]\n' >> "$img/user-data"
+  fi
+  (cd "$img"; genisoimage -quiet -o seed.iso -V cidata -J -r user-data meta-data)
+  install -m 644 "$img/seed.iso" "$d/seed.iso"
+  mv "$img/os" "$d/os.qcow2"; chown "$u" "$d/os.qcow2"
+fi
+unit=homestead-$n.service
+printf '[Unit]\nAfter=network-online.target\n[Service]\nUser=%s\nSupplementaryGroups=kvm\nNoNewPrivileges=yes\nProtectHome=yes\nPrivateTmp=yes\nExecStart=/usr/bin/qemu-system-x86_64 -accel kvm -cpu host -m %s -smp 2 -display none -serial null -monitor none -drive file=%s/os.qcow2,if=virtio,format=qcow2 -cdrom %s/seed.iso -nic user,model=virtio-net-pci,hostfwd=tcp:127.0.0.1:%s-:22%s\n[Install]\nWantedBy=multi-user.target\n' "$u" "$ram" "$d" "$d" "$ssh" "$extra" > /etc/systemd/system/$unit
+systemctl daemon-reload
+if [[ $n == control ]]; then systemctl enable "$unit"; fi
+systemctl start "$unit"
+echo "Guest starting. Inspect: sudo ssh -i $key -p $ssh debian@127.0.0.1 sudo cloud-init status --wait"

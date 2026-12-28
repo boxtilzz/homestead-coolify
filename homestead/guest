@@ -1,0 +1,16 @@
+#!/bin/bash
+set -euo pipefail
+cd /opt/homestead
+sha256sum -c SHA256SUMS
+if [[ ${1:-} == --check ]]; then bash -n install.sh; exit; fi
+[[ $EUID == 0 ]] || exit 1
+if [[ ! -s /root/homestead-admin ]]; then
+  [[ ! -e /data/coolify/source/.env ]] || exit 2
+  (umask 077; printf 'Hs9!%s\n' "$(openssl rand -hex 24)" > /root/homestead-admin)
+fi
+export ROOT_USER_EMAIL=admin@homestead.local ROOT_USERNAME=Homestead AUTOUPDATE=false
+ROOT_USER_PASSWORD=$(</root/homestead-admin); export ROOT_USER_PASSWORD
+bash install.sh 4.7.13
+curl --retry 12 --retry-delay 5 --retry-connrefused -fsS http://127.0.0.1:8000/api/health >/dev/null
+docker inspect -f '{{.Config.Image}}' coolify | grep -E ':4[.]7[.]13$'
+printf 'Admin: admin@homestead.local | Password: /root/homestead-admin | port 8000\n'
